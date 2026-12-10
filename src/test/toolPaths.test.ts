@@ -12,7 +12,8 @@ const posix = process.platform !== 'win32' ? suite : suite.skip;
 
 posix('Cppcheck resolution Test Suite', () => {
     let work = '';
-    let saved: NodeJS.ProcessEnv;
+    const keys = ['CORETRACE_HOMEBREW_BIN', 'HOME', 'PATH'] as const;
+    let saved: Partial<Record<typeof keys[number], string>>;
 
     /** A fake Cppcheck reporting `version`, without --output-format=sarif support. */
     function cppcheck(dir: string, version: string): string {
@@ -24,7 +25,7 @@ posix('Cppcheck resolution Test Suite', () => {
 
     setup(() => {
         work = fs.mkdtempSync(path.join(os.tmpdir(), 'ctrace-cppcheck-'));
-        saved = { ...process.env };
+        saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
         // No Homebrew prefix, an empty home, and only our fake bin dir plus the system on PATH.
         process.env.CORETRACE_HOMEBREW_BIN = path.join(work, 'homebrew', 'bin');
         process.env.HOME = path.join(work, 'home');
@@ -33,7 +34,11 @@ posix('Cppcheck resolution Test Suite', () => {
     });
 
     teardown(() => {
-        process.env = saved;
+        // Assigning process.env itself would detach it from the real environment
+        // (os.homedir, later tests): restore the keys one by one.
+        for (const key of keys) {
+            if (saved[key] === undefined) { delete process.env[key]; } else { process.env[key] = saved[key]; }
+        }
         fs.rmSync(work, { recursive: true, force: true });
     });
 
