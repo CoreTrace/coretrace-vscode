@@ -33,8 +33,8 @@ suite('Incomplete scans', function () {
         }],
     });
     const scan = () => vscode.commands.executeCommand('ctrace.runWorkspaceAnalysis', {
-        // No C tool selected: the C dependency check would wait for an answer.
-        uiState: { staticTools: ['coretrace-python-analyzer'], dynamicEnabled: false },
+        // C files need one tool: invoked, the stack analyzer has no installer prompt.
+        uiState: { staticTools: ['coretrace-python-analyzer'], dynamicEnabled: false, invokedTools: ['ctrace_stack_analyzer'] },
     });
     const analysed = () => launched.filter(c => c.includes('--sarif-format')).map(c => path.basename(inputOf(c))).sort();
 
