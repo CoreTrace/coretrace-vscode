@@ -5,6 +5,7 @@
     const runBtn = document.getElementById('run-btn');
     const runLabel = document.getElementById('run-label');
     const resultsContainer = document.getElementById('results-container');
+    const coverageNote = document.getElementById('coverage-note');
     const vulnList = document.getElementById('vuln-list');
     const vulnCount = document.getElementById('vuln-count');
     const findingsSearch = document.getElementById('findings-search');
@@ -83,10 +84,13 @@
     const smtSecondaryGroup = document.getElementById('smt-secondary-group');
     const smtModeSelect = document.getElementById('smt-mode');
     const persistedState = vscode.getState() || {};
+    // Static tools of the versions that did not save knownStaticTools.
+    const LEGACY_STATIC_TOOLS = ['cppcheck', 'flawfinder', 'ikos', 'tscancode', 'ctrace_stack_analyzer'];
     // While a search forces sections open: the ones to reopen afterwards.
     let settingsSearchRestore = null;
     let analysisProfile = 'full';
     let findings = [];
+    let appliedDynamicSetting = persistedState.appliedDynamicSetting;
     let ignoredCount = 0;
     let currentStatus = 'ready';
     let isRunning = false;
@@ -211,7 +215,7 @@
         if (fileLabel) {
             fileLabel.textContent = workspace
                 ? 'All C/C++ files in workspace'
-                : (lastFileName || 'Open a C/C++ file to analyse');
+                : (lastFileName || 'Open a C/C++ or Python file to analyse');
         }
         [onlyDirGroup, excludeDirGroup].forEach(group => {
             if (!group) { return; }
@@ -363,7 +367,8 @@
 
         setScanMode(persistedState.scanWorkspace === true);
         setAnalysisProfile(saved.analysisProfile || 'full');
-        restoreToolSelection('.static-tool', saved.staticTools, saved.staticEnabled !== false, saved.dynamicTools);
+        restoreToolSelection('.static-tool', saved.staticTools, saved.staticEnabled !== false, saved.dynamicTools,
+            persistedState.knownStaticTools || LEGACY_STATIC_TOOLS);
         restoreToolSelection('.dynamic-tool', saved.dynamicTools, saved.dynamicEnabled !== false);
         const isWs = persistedState.scanWorkspace === true;
         setValue('only-function', saved.onlyFunction || '');
@@ -399,8 +404,10 @@
 
     function saveUiState() {
         vscode.setState({
+            appliedDynamicSetting,
             uiState: readCtraceUiState(),
             scanWorkspace,
+            knownStaticTools: [...document.querySelectorAll('.static-tool')].map(tool => tool.value),
             openSections: openSectionKeys(),
         });
         refreshSettingsIndicators();
@@ -605,10 +612,14 @@
         return Array.from(document.querySelectorAll(`${selector}:checked`)).map(element => element.value);
     }
 
-    function restoreToolSelection(selector, savedTools, enabled, fallbackSavedTools) {
+    function restoreToolSelection(selector, savedTools, enabled, fallbackSavedTools, knownTools) {
         const selected = Array.isArray(savedTools) ? savedTools : null;
         document.querySelectorAll(selector).forEach(tool => {
-            if (selected) {
+            if (selected && Array.isArray(knownTools) && !knownTools.includes(tool.value)) {
+                // A tool added since this state was saved: the user never
+                // turned it off, so it starts on like in a fresh install.
+                tool.checked = enabled;
+            } else if (selected) {
                 const inSaved = selected.includes(tool.value);
                 const inFallback = Array.isArray(fallbackSavedTools) && fallbackSavedTools.includes(tool.value);
                 tool.checked = inSaved || inFallback;
@@ -657,7 +668,7 @@
                 setRunning(true);
                 break;
             case 'analysis-result':
-                handleAnalysisResult(msg.data, msg.restored === true, msg.savedAt, msg.refresh === true);
+                handleAnalysisResult(msg.data, msg.restored === true, msg.savedAt, msg.refresh === true, msg.coverageNote);
                 break;
             case 'clear-results':
                 clearDisplayedResults();
@@ -683,6 +694,15 @@
                     fileLabel.textContent = lastFileName;
                 }
                 break;
+            case 'set-dynamic-analysis':
+                if (msg.id !== appliedDynamicSetting) {
+                    document.querySelectorAll('.dynamic-tool').forEach(tool => { tool.checked = msg.enabled === true; });
+                    updateAnalysisModeStyles();
+                    appliedDynamicSetting = msg.id;
+                    saveUiState();
+                }
+                vscode.postMessage({ type: 'dynamic-setting-saved', id: msg.id });
+                break;
             case 'compile-commands-selected':
                 setValue('compile-commands-path', msg.path || '');
                 saveUiState();
@@ -693,7 +713,7 @@
             case 'focus-stack-tab':
                 switchResultTab('stack');
                 if (msg.functionName && stackModel) {
-                    const id = stackTreeLib.resolveName(stackModel, msg.functionName);
+                    const id = stackTreeLib.resolveName(stackModel, msg.functionName, msg.file);
                     if (id) { revealStackFunction(id); }
                 }
                 break;
@@ -767,12 +787,16 @@
         }
     }
 
-    function handleAnalysisResult(sarif, restored = false, savedAt, refresh = false) {
+    function handleAnalysisResult(sarif, restored = false, savedAt, refresh = false, omittedCoverage) {
+        coverageNote.textContent = omittedCoverage || '';
+        coverageNote.hidden = !omittedCoverage;
         // A refresh only re-applies the ignore list: keep the current status.
         if (!refresh) {
             setRunning(false);
             const savedLabel = Number.isFinite(savedAt) ? new Date(savedAt).toLocaleString() : 'Saved results';
-            setStatus(restored ? 'Last analysis' : 'Analysis complete', restored ? savedLabel : 'Findings are shown below', 'success');
+            const title = omittedCoverage ? 'Partial analysis' : 'Analysis complete';
+            setStatus(restored ? (omittedCoverage ? 'Last partial analysis' : 'Last analysis') : title,
+                restored ? savedLabel : 'Findings are shown below', omittedCoverage ? 'warning' : 'success');
             setProgress(100);
         }
 
@@ -810,18 +834,14 @@
         updateSummary(findings);
         renderFilteredFindings();
 
-        if (count === 0 && vulnList) {
-            vulnList.innerHTML = '<li class="info-item">No issues detected for the selected scope.</li>';
-            appendIgnoredNotice();
-            if (typeof lucide !== 'undefined') { lucide.createIcons(); }
-        }
-
         if (tabVulnBadge) {
             tabVulnBadge.textContent = String(count);
         }
     }
 
     function clearDisplayedResults() {
+        coverageNote.hidden = true;
+        coverageNote.textContent = '';
         findings = [];
         stackModel = null;
         stackExpanded = new Set();
@@ -1000,7 +1020,7 @@
 
         const name = document.createElement('span');
         name.className = 'stack-row-name';
-        appendHighlighted(name, node.name, query);
+        appendHighlighted(name, stackTreeLib.displayName(stackModel, row.id), query);
 
         const badges = document.createElement('span');
         badges.className = 'stack-row-badges';
@@ -1210,8 +1230,8 @@
             const link = document.createElement('button');
             link.type = 'button';
             link.className = 'stack-link';
-            link.textContent = id;
-            link.title = `Show ${id} in the tree`;
+            link.textContent = stackTreeLib.displayName(stackModel, id);
+            link.title = `Show ${link.textContent} in the tree`;
             link.addEventListener('click', () => revealStackFunction(id));
             row.appendChild(link);
         });
@@ -1283,7 +1303,14 @@
         if (findings.length > 0 && filtered.length === 0 && vulnList) {
             vulnList.innerHTML = '<li class="info-item">No findings match the current filters.</li>';
         }
-        if (findings.length > 0) { appendIgnoredNotice(); }
+        if (findings.length === 0) {
+            const message = coverageNote.hidden ? 'No issues detected for the selected scope.' : 'No issues detected by the tools that ran.';
+            const item = document.createElement('li');
+            item.className = 'info-item';
+            item.textContent = message;
+            vulnList.appendChild(item);
+        }
+        appendIgnoredNotice();
     }
 
     function appendIgnoredNotice() {

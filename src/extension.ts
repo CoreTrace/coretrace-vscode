@@ -4,14 +4,14 @@ import * as path from 'path';
 
 import { SidebarProvider } from './SidebarProvider';
 import { locateBinary } from './ctrace/BinaryLocator';
-import { buildCommand, isWslAvailable } from './ctrace/CommandBuilder';
+import { buildCommand, executionDistro, executionTarget, ExecutionTarget, isWslAvailable, pathInExecutionTarget, wslDistroOf } from './ctrace/CommandBuilder';
 import { runCommand, DEFAULT_TIMEOUT_MS } from './ctrace/AnalysisRunner';
 import { parseSarifOutput } from './ctrace/SarifParser';
 import { updateDiagnostics, clearDiagnostics, getFindingForDiagnostic, FindingRef } from './ctrace/DiagnosticsManager';
-import { buildCtraceArgs, buildStackAnalyzerArgs, createReportPath, createConfigPath, generateConfigFileIfNeeded, shellQuoteArgs, CtraceUIState } from './ctraceRunner';
+import { buildCtraceArgs, buildStackAnalyzerArgs, createReportPath, createConfigPath, generateConfigFileIfNeeded, effectiveAnalyzers, readCtraceConfig, prepareScanDirectory, shellQuoteArgs, CtraceUIState, sourceLanguage, analysesLanguage, workspaceSourceExtensions, PYTHON_EXCLUDED_DIRS, SourceLanguage } from './ctraceRunner';
 import { getFunctionSymbols, cleanFunctionName } from './utils/symbolExtractor';
 import { CtraceCodeLensProvider } from './codelens/CtraceCodeLensProvider';
-import { ensureBinary, isUpdatingBinary, setBinaryUpdateListener } from './ctrace/BinaryUpdater';
+import { ensureBinary, getLastBinaryProblem, isUpdatingBinary, setBinaryUpdateListener } from './ctrace/BinaryUpdater';
 import {
     clearCache,
     findCompileCommandsPath,
@@ -21,13 +21,16 @@ import {
     analysisContextKey,
     cacheFileAnalysis,
     WorkspaceFile,
+    PYTHON_MANIFEST_GLOB,
 } from './ctrace/WorkspaceScanner';
 import { FindingIgnoreList, relativeFindingPath, IGNORE_FILE_NAME } from './ctrace/FindingIgnoreList';
 import { IgnoreFindingCodeActionProvider } from './codelens/IgnoreFindingCodeActionProvider';
 import { checkDependencies, installDependencies } from './ctrace/DependencyInstaller';
 import { StackManager } from './ctrace/StackManager';
+import { isRuntimeAnalyzerAvailable } from './ctrace/RuntimeAnalyzer';
 import { parseStackReport, mergeStackReports } from './ctrace/StackParser';
 import { FindingsStore } from './ctrace/FindingsStore';
+import { EXIT_INCOMPLETE, failedTools } from './ctrace/RunOutcome';
 
 export function activate(context: vscode.ExtensionContext) {
 
@@ -37,7 +40,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // ── Sidebar ──────────────────────────────────────────────────────────────
     const findingsStore = new FindingsStore(context.workspaceState);
-    const sidebarProvider = new SidebarProvider(context.extensionUri, findingsStore);
+    const sidebarProvider = new SidebarProvider(context.extensionUri, findingsStore, context.workspaceState);
     // Register the provider itself as a Disposable so its view-scoped
     // subscriptions are guaranteed to be released on extension deactivation,
     // even if `onDidDispose` is never fired by VS Code.
@@ -69,7 +72,7 @@ export function activate(context: vscode.ExtensionContext) {
     const ignoreList = new FindingIgnoreList(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath);
     context.subscriptions.push(ignoreList);
     const isIgnored = (fingerprint: string) => ignoreList.has(fingerprint);
-    for (const language of ['c', 'cpp', 'objective-c', 'objective-cpp']) {
+    for (const language of ['c', 'cpp', 'objective-c', 'objective-cpp', 'python']) {
         context.subscriptions.push(vscode.languages.registerCodeActionsProvider(
             { language },
             new IgnoreFindingCodeActionProvider(),
@@ -80,6 +83,7 @@ export function activate(context: vscode.ExtensionContext) {
     // SARIF of the latest analysis, per analysed file, so that ignoring a
     // finding can refresh the Problems panel and the sidebar without a rerun.
     let lastSarifByFile = new Map<string, any>();
+    let lastCoverageNote: string | undefined;
     let republishPending = false;
 
     async function republishFindings(): Promise<void> {
@@ -93,8 +97,8 @@ export function activate(context: vscode.ExtensionContext) {
                 updateDiagnostics(sarif, diagnosticCollection, fp, false, { isIgnored });
             }
             const merged = mergeSarifDocs([...lastSarifByFile.values()]);
-            await findingsStore.save(merged).catch(() => { /* best effort */ });
-            sidebarProvider.postMessage({ type: 'analysis-result', data: merged, refresh: true });
+            await findingsStore.save(merged, undefined, lastCoverageNote).catch(() => { /* best effort */ });
+            sidebarProvider.postMessage({ type: 'analysis-result', data: merged, coverageNote: lastCoverageNote, refresh: true });
             return;
         }
         // Results restored from a previous session: only the sidebar shows them.
@@ -104,10 +108,14 @@ export function activate(context: vscode.ExtensionContext) {
             const fingerprint = result.properties?.ctraceFingerprint;
             if (fingerprint) { result.properties = { ...result.properties, ctraceIgnored: ignoreList.has(fingerprint) }; }
         }
-        await findingsStore.save(snapshot.report, snapshot.savedAt).catch(() => { /* best effort */ });
-        sidebarProvider.postMessage({ type: 'analysis-result', data: snapshot.report, restored: true, savedAt: snapshot.savedAt, refresh: true });
+        await findingsStore.save(snapshot.report, snapshot.savedAt, snapshot.coverageNote).catch(() => { /* best effort */ });
+        sidebarProvider.postMessage({ type: 'analysis-result', data: snapshot.report, coverageNote: snapshot.coverageNote, restored: true, savedAt: snapshot.savedAt, refresh: true });
     }
     context.subscriptions.push(ignoreList.onDidChange(() => { void republishFindings(); }));
+    context.subscriptions.push(ignoreList.onDidFailToRead(problem => {
+        output.appendLine(`[ctrace] ${problem}`);
+        vscode.window.showWarningMessage(`${problem} The findings ignored before stay ignored until it is fixed.`);
+    }));
 
     // Results of unchanged files from previous workspace scans.
     const analysisCacheReady = initAnalysisCache(context.storageUri?.fsPath);
@@ -134,9 +142,26 @@ export function activate(context: vscode.ExtensionContext) {
             const hint = process.platform === 'darwin' && process.arch !== 'arm64'
                 ? '\nCoreTrace publishes no prebuilt binary for Intel Macs: build it from https://github.com/CoreTrace/coretrace and put `ctrace` on your PATH.'
                 : '';
-            vscode.window.showErrorMessage(
-                `Ctrace binary could not be found or downloaded. Checked: \n- ${globalStorage}/bin\n- ${extPath}\n- PATH${hint}\nSee the "Ctrace" Output channel for details.`
-            );
+            const problem = getLastBinaryProblem();
+            // A failed lookup or download can succeed on a retry; a missing platform build cannot.
+            const retryable = problem && problem.kind !== 'no-asset';
+            const message = problem?.kind === 'release-lookup'
+                ? `No ctrace binary is installed yet, and CoreTrace could not look up its latest release. ${problem.message}`
+                : problem?.kind === 'download'
+                    ? `No ctrace binary is installed yet, and downloading it failed. ${problem.message}`
+                    : `Ctrace binary could not be found or downloaded. Checked: \n- ${globalStorage}/bin\n- ${extPath}\n- PATH${problem ? `\n${problem.message}` : ''}${hint}`;
+            const actions = retryable ? ['Retry', 'Show Output'] : ['Show Output'];
+            void vscode.window.showErrorMessage(message, ...actions).then(async action => {
+                if (action === 'Show Output') { output.show(true); }
+                if (action === 'Retry') {
+                    const binary = await ensureBinary(context, output, { force: true }).catch(() => null);
+                    if (binary) {
+                        vscode.window.showInformationMessage('ctrace is installed. Run the analysis again.');
+                    } else {
+                        void locateOrError();
+                    }
+                }
+            });
         }
         return p;
     }
@@ -146,45 +171,73 @@ export function activate(context: vscode.ExtensionContext) {
 
     // ── Command: ctrace.installDependencies ──────────────────────────────────
     context.subscriptions.push(
-        vscode.commands.registerCommand('ctrace.installDependencies', async () => {
+        vscode.commands.registerCommand('ctrace.installDependencies', async (arg?: { distro?: string | null }): Promise<boolean> => {
             if (process.platform === 'win32' && !isWslAvailable()) {
                 output.appendLine('[ctrace] Windows Subsystem for Linux (WSL) is required to install dependencies on Windows.');
                 promptWslInstallation();
-                return;
+                return false;
             }
 
-            await vscode.window.withProgress(
+            return vscode.window.withProgress(
                 {
                     location: vscode.ProgressLocation.Notification,
                     title: 'CoreTrace: Installing Analyzers & Dependencies',
                     cancellable: false,
                 },
-                async (progress) => {
-                    await installDependencies(output, progress);
+                async (progress): Promise<boolean> => {
+                    // Install where the scan runs: the distribution a preflight
+                    // asked for, else the one of the active file (WSL paths).
+                    const activeFile = vscode.window.activeTextEditor?.document.uri.fsPath;
+                    const distro = arg && 'distro' in arg
+                        ? arg.distro ?? null
+                        : process.platform === 'win32' ? executionDistro(activeFile) : null;
+                    if (distro) { output.appendLine(`[ctrace] Installing the analyzers in the WSL distribution ${distro}.`); }
+                    return installDependencies(output, progress, distro);
                 }
             );
         })
     );
 
     // ── Command: ctrace.runAnalysis ──────────────────────────────────────────
-    context.subscriptions.push(
-        vscode.commands.registerCommand('ctrace.runAnalysis', async (arg?: any) => {
-            if (isRunning) {
-                vscode.window.showWarningMessage('An analysis is already in progress.');
-                sidebarProvider.postMessage({ type: 'analysis-done' });
-                return;
+    // The guard is taken before the first await and released on every exit:
+    // a second request during the dependency prompt, or a setup step that
+    // throws, can neither start a second run nor leave the guard stuck.
+    async function runGuarded(run: (generatedConfigs: string[]) => Promise<void>): Promise<void> {
+        if (isRunning) {
+            // The sidebar shows the active run: leave its status alone.
+            vscode.window.showWarningMessage('An analysis is already in progress.');
+            return;
+        }
+        isRunning = true;
+        const generatedConfigs: string[] = [];
+        try {
+            await run(generatedConfigs);
+        } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            output.appendLine(`[ctrace] Analysis could not start: ${message}`);
+            vscode.window.showErrorMessage(`Ctrace analysis could not start: ${message}`);
+            sidebarProvider.postMessage({ type: 'analysis-error', message: 'Analysis not started', detail: message });
+        } finally {
+            generatedConfigs.forEach(tryDelete);
+            isRunning = false;
+            sidebarProvider.postMessage({ type: 'analysis-done' });
+            if (republishPending) {
+                republishPending = false;
+                void republishFindings();
             }
+        }
+    }
 
+    context.subscriptions.push(
+        vscode.commands.registerCommand('ctrace.runAnalysis', (arg?: any) => runGuarded(async generatedConfigs => {
             if (process.platform === 'win32' && !isWslAvailable()) {
                 output.appendLine('[ctrace] Windows Subsystem for Linux (WSL) is required to run Ctrace on Windows.');
                 promptWslInstallation();
-                sidebarProvider.postMessage({ type: 'analysis-done' });
                 return;
             }
 
             if (isUpdatingBinary()) {
                 vscode.window.showWarningMessage('Ctrace is currently updating. Please wait for the download to finish before running an analysis.');
-                sidebarProvider.postMessage({ type: 'analysis-done' });
                 return;
             }
 
@@ -197,51 +250,45 @@ export function activate(context: vscode.ExtensionContext) {
             const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
             if (!workspaceRoot) {
                 vscode.window.showErrorMessage('Please open a workspace folder.');
-                sidebarProvider.postMessage({ type: 'analysis-done' });
                 return;
-            }
-
-            const requestedStaticTools: string[] = uiState.staticTools ?? ['cppcheck', 'flawfinder', 'ikos', 'tscancode', 'ctrace_stack_analyzer'];
-            if (uiState.staticEnabled !== false && requestedStaticTools.length > 0) {
-                const depStatus = await checkDependencies();
-                const missingRequested = requestedStaticTools.filter((t) => depStatus.missing.includes(t));
-                if (missingRequested.length > 0) {
-                    const action = await vscode.window.showWarningMessage(
-                        `CoreTrace: The following analyzer(s) are not configured: ${missingRequested.join(', ')}. Would you like to install them now?`,
-                        'Install Analyzers',
-                        'Run Anyway'
-                    );
-                    if (action === 'Install Analyzers') {
-                        sidebarProvider.postMessage({ type: 'analysis-done' });
-                        vscode.commands.executeCommand('ctrace.installDependencies');
-                        return;
-                    }
-                }
             }
 
             // ── Determine files to analyse ───────────────────────────────────
             let filesToAnalyze: string[];
+            const userConfig = readCtraceConfig(uiState.configFile);
+            const analyzers = effectiveAnalyzers(uiState, userConfig);
+            const cEnabled = analyzers.static || analyzers.runtime;
+            const pythonEnabled = analysesLanguage(uiState, 'python', userConfig);
+            const languages: SourceLanguage[] = [];
+            if (cEnabled) { languages.push('c'); }
+            if (pythonEnabled) { languages.push('python'); }
+            if (!languages.length) {
+                vscode.window.showWarningMessage('Select an analyzer before running an analysis.');
+                sidebarProvider.postMessage({ type: 'analysis-error', message: 'No tools selected' });
+                return;
+            }
 
             if (scanWorkspace) {
                 const userExclude = uiState.excludeDir
                     ? uiState.excludeDir.split(',').map((s: string) => `**/${s.trim()}/**`).filter(Boolean).join(',')
                     : '';
-                const excludeGlob = `{**/node_modules/**,**/.git/**,**/build/**,**/out/**,**/.cache/**,**/.vscode/**${userExclude ? ',' + userExclude : ''}}`;
+                const pythonExclude = pythonEnabled ? PYTHON_EXCLUDED_DIRS.map(dir => `,**/${dir}/**`).join('') : '';
+                const excludeGlob = `{**/node_modules/**,**/.git/**,**/build/**,**/out/**,**/.cache/**,**/.vscode/**${pythonExclude}${userExclude ? ',' + userExclude : ''}}`;
 
-                let includeGlob = '**/*.{c,cpp,cc,cxx}';
+                const extensions = workspaceSourceExtensions(languages);
+                let includeGlob = `**/*.${extensions}`;
                 if (uiState.onlyDir) {
                     const dirs = uiState.onlyDir.split(',').map((s: string) => s.trim()).filter(Boolean);
                     if (dirs.length === 1) {
-                        includeGlob = `${dirs[0]}/**/*.{c,cpp,cc,cxx}`;
+                        includeGlob = `${dirs[0]}/**/*.${extensions}`;
                     } else if (dirs.length > 1) {
-                        includeGlob = `{${dirs.map((d: string) => `${d}/**/*.{c,cpp,cc,cxx}`).join(',')}}`;
+                        includeGlob = `{${dirs.map((d: string) => `${d}/**/*.${extensions}`).join(',')}}`;
                     }
                 }
 
                 const uris = await vscode.workspace.findFiles(includeGlob, excludeGlob);
                 if (uris.length === 0) {
-                    vscode.window.showWarningMessage('No C/C++ files found in the current workspace matching the filters.');
-                    sidebarProvider._view?.webview.postMessage({ type: 'analysis-done' });
+                    vscode.window.showWarningMessage(`No ${languages.map(language => language === 'c' ? 'C/C++' : 'Python').join(' or ')} files found in the current workspace matching the filters.`);
                     return;
                 }
                 filesToAnalyze = uris.map(u => u.fsPath);
@@ -251,27 +298,57 @@ export function activate(context: vscode.ExtensionContext) {
                     : vscode.window.activeTextEditor?.document.uri;
                 if (!targetUri) {
                     vscode.window.showErrorMessage('No active file to analyse.');
-                    sidebarProvider._view?.webview.postMessage({ type: 'analysis-done' });
                     return;
                 }
-                const ext = path.extname(targetUri.fsPath).toLowerCase();
-                const C_EXTENSIONS = new Set(['.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.hh']);
-                if (targetUri.scheme !== 'file' || !C_EXTENSIONS.has(ext)) {
-                    vscode.window.showWarningMessage('Please open or focus a C/C++ source file (.c, .cpp, .cc, .cxx) to analyse.');
-                    sidebarProvider._view?.webview.postMessage({ type: 'analysis-done' });
+                const language = sourceLanguage(targetUri.fsPath);
+                if (targetUri.scheme !== 'file' || !language) {
+                    vscode.window.showWarningMessage('Please open or focus a C/C++ (.c, .cpp, .cc, .cxx) or Python (.py) source file to analyse.');
+                    return;
+                }
+                if (!languages.includes(language)) {
+                    const message = language === 'python' ? 'Select the Python analyzer to analyse this file.' : 'Select a C/C++ analyzer to analyse this file.';
+                    vscode.window.showWarningMessage(message);
+                    sidebarProvider.postMessage({ type: 'analysis-error', message: 'No tools selected for this file', detail: message });
                     return;
                 }
                 filesToAnalyze = [targetUri.fsPath];
             }
 
+            // Only the C and C++ tools have to be installed; the Python analyzer ships with ctrace.
+            const hasCFiles = filesToAnalyze.some(file => sourceLanguage(file) === 'c');
+            const requestedStaticTools: string[] = (uiState.staticTools ?? ['cppcheck', 'flawfinder', 'ikos', 'tscancode', 'ctrace_stack_analyzer'])
+                .filter(tool => tool !== 'coretrace-python-analyzer');
+            if (hasCFiles && uiState.staticEnabled !== false && requestedStaticTools.length > 0) {
+                // The analyzers are checked in the distribution that will run the scan.
+                const toolsDistro = process.platform === 'win32'
+                    ? executionDistro(scanWorkspace ? workspaceRoot : filesToAnalyze[0])
+                    : null;
+                const depStatus = await checkDependencies(toolsDistro);
+                const missingRequested = requestedStaticTools.filter((t) => depStatus.missing.includes(t));
+                if (missingRequested.length > 0) {
+                    const action = await vscode.window.showWarningMessage(
+                        `CoreTrace: The following analyzer(s) are not configured: ${missingRequested.join(', ')}. Would you like to install them now?`,
+                        'Install Analyzers',
+                        'Run Anyway'
+                    );
+                    if (action === 'Install Analyzers') {
+                        // Waits for the installer and its verification, then the
+                        // scan goes on with the tools just installed.
+                        const installed = await vscode.commands.executeCommand<boolean>('ctrace.installDependencies', { distro: toolsDistro });
+                        if (!installed) {
+                            sidebarProvider.postMessage({ type: 'analysis-done' });
+                            return;
+                        }
+                    }
+                }
+            }
+
             // ── Locate binary ────────────────────────────────────────────────
             const ctracePath = await locateOrError();
             if (!ctracePath) {
-                sidebarProvider.postMessage({ type: 'analysis-done' });
                 return;
             }
 
-            isRunning = true;
             sidebarProvider.postMessage({ type: 'analysis-start' });
 
             const extensionPath = context.extensionUri.fsPath;
@@ -310,17 +387,97 @@ export function activate(context: vscode.ExtensionContext) {
                 ? timeoutSeconds * 1000
                 : DEFAULT_TIMEOUT_MS;
 
+            // Dynamic analysis needs the runtime analyzer, which macOS releases
+            // do not include and each WSL distribution may lack: files that run
+            // where it is missing are analysed without it.
+            interface ScanGroup {
+                files: string[];
+                language: SourceLanguage;
+                target: ExecutionTarget;
+                skipRuntime: boolean;
+                generatedConfig?: string;
+                cacheKey?: string;
+            }
+            const groups = new Map<string, ScanGroup>();
+            const groupFor = new Map<string, ScanGroup>();
+            let skippedCount = 0;
+            for (const file of filesToAnalyze) {
+                const language = sourceLanguage(file) ?? 'c';
+                const distro = process.platform === 'win32' ? wslDistroOf(file) ?? '' : '';
+                const key = JSON.stringify([language, distro.toLowerCase()]);
+                let group = groups.get(key);
+                if (!group) {
+                    const target = executionTarget(ctracePath, file);
+                    const skipRuntime = language === 'c' && analyzers.runtime
+                        && !await isRuntimeAnalyzerAvailable(target, analyzers.runtimePath, extensionPath);
+                    group = { files: [], language, target, skipRuntime };
+                    groups.set(key, group);
+                }
+                if (group.skipRuntime) { skippedCount++; }
+                if (!group.skipRuntime || analyzers.static) {
+                    group.files.push(file);
+                    groupFor.set(file, group);
+                }
+            }
+            let coverageNote: string | undefined;
+            let dynamicNotice: string | undefined;
+            if (skippedCount > 0) {
+                const count = `${skippedCount} C/C++ file${skippedCount > 1 ? 's' : ''}`;
+                const reason = 'coretrace-runtime-analyzer cannot be found where ctrace runs (macOS releases do not include it)';
+                coverageNote = analyzers.static
+                    ? `Dynamic analysis was skipped for ${count}.`
+                    : `${count} skipped because no C/C++ analyzer was available.`;
+                if (analyzers.static) {
+                    dynamicNotice = `Dynamic analysis will be skipped for ${count}: ${reason}. The selected static tools will still run.`;
+                } else {
+                    // No tool left for them: ctrace would report a clean result without checking anything.
+                    filesToAnalyze = filesToAnalyze.filter(file => groupFor.has(file));
+                    dynamicNotice = `${count} will not be analysed: ${reason}, and no static C/C++ tool is selected.`;
+                    if (filesToAnalyze.length === 0) {
+                        output.appendLine(`[ctrace] ${dynamicNotice}`);
+                        vscode.window.showWarningMessage(dynamicNotice);
+                        sidebarProvider.postMessage({ type: 'analysis-error', message: 'No tools selected', detail: dynamicNotice });
+                        return;
+                    }
+                }
+                // The action changes the sidebar's settings, so it only helps runs started from there.
+                const actions = arg?.fromSidebar === true && !analyzers.configDynamic ? ['Turn Off Dynamic Analysis'] : [];
+                void vscode.window.showWarningMessage(dynamicNotice, ...actions).then(action => {
+                    if (action) { return sidebarProvider.disableDynamicAnalysis(); }
+                });
+            }
+
             const autoEntryPoints = uiState.autoEntryPoints === true
                 || ctraceConfig.get<boolean>('analysis.autoEntryPoints', false);
 
-            if (scanMode === 'file' && autoEntryPoints && !uiState.entryPoints?.length) {
+            // Entry points are C and C++ function names.
+            if (scanMode === 'file' && autoEntryPoints && !uiState.entryPoints?.length && sourceLanguage(filesToAnalyze[0]) === 'c') {
                 const document = await vscode.workspace.openTextDocument(vscode.Uri.file(filesToAnalyze[0]));
                 const symbols = await getFunctionSymbols(document);
                 effectiveUiState = { ...effectiveUiState, scanMode, entryPoints: symbols };
             }
 
+            const noDynamicState: CtraceUIState = { ...effectiveUiState, dynamicEnabled: false, skipRuntimeAnalyzer: true };
+            const stateFor = (group: ScanGroup) => group.skipRuntime ? noDynamicState : effectiveUiState;
+
             output.show(true);
             output.clear();
+            if (dynamicNotice) { output.appendLine(`[ctrace] ${dynamicNotice}`); }
+
+            // ── Scan files ───────────────────────────────────────────────────
+            // Written before anything runs: without the config, ctrace would
+            // run without the requested macros, include paths or filters.
+            const scanDir = prepareScanDirectory(context.globalStorageUri.fsPath);
+            const configPath = createConfigPath(scanDir);
+            for (const group of groups.values()) {
+                if (!group.files.length) { continue; }
+                const candidate = configPath.replace(/\.json$/, `-${generatedConfigs.length}.json`);
+                if (generateConfigFileIfNeeded(candidate, stateFor(group), workspaceRoot, ctraceConfig, userConfig,
+                    file => pathInExecutionTarget(file, group.target))) {
+                    group.generatedConfig = candidate;
+                    generatedConfigs.push(candidate);
+                }
+            }
 
             // ── Run with progress ────────────────────────────────────────────
             await vscode.window.withProgress(
@@ -334,7 +491,7 @@ export function activate(context: vscode.ExtensionContext) {
                 async (progress, token) => {
                     const allSarif: any[] = [];
                     const allStackReports: any[] = [];
-                    lastSarifByFile = new Map();
+                    const sarifByFile = new Map<string, any>();
 
                     // Clear once before the loop so workspace-mode doesn't wipe
                     // previously collected diagnostics on every file.
@@ -342,9 +499,6 @@ export function activate(context: vscode.ExtensionContext) {
                         clearDiagnostics(diagnosticCollection);
                         StackManager.instance.clear();
                     }
-
-                    const configPath = createConfigPath(extensionPath);
-                    const hasConfig = generateConfigFileIfNeeded(configPath, effectiveUiState, workspaceRoot, ctraceConfig);
 
                     const publishStack = (stackReport: any) => {
                         allStackReports.push(stackReport);
@@ -362,28 +516,34 @@ export function activate(context: vscode.ExtensionContext) {
                     // Reuse the results of files whose content, headers and
                     // ctrace invocation are unchanged since they were analysed.
                     const incremental = scanWorkspace && ctraceConfig.get<boolean>('workspace.incremental', true);
-                    let contextKey = '';
+                    // Cache the effective config and execution target for each language.
                     let queue: WorkspaceFile[] = filesToAnalyze.map(fsPath => ({ fsPath, hash: '' }));
                     let cachedCount = 0;
                     if (incremental) {
                         await analysisCacheReady;
-                        const placeholderState = {
-                            ...effectiveUiState,
-                            reportFile: '<report>',
-                            configFile: hasConfig ? '<config>' : effectiveUiState.configFile,
-                        };
-                        let configContent = '';
-                        try { configContent = hasConfig ? fs.readFileSync(configPath, 'utf8') : ''; } catch { /* ignore */ }
-                        contextKey = await analysisContextKey(
-                            [buildCtraceArgs(placeholderState, ctraceConfig), buildStackAnalyzerArgs(placeholderState, ctraceConfig), configContent, timeoutMs],
-                            [ctracePath, effectiveUiState.compileCommandsPath, effectiveUiState.configFile]
-                        );
-                        const partition = await partitionFiles(filesToAnalyze, contextKey);
-                        queue = partition.changed;
-                        cachedCount = partition.cached.size;
-                        for (const [fp, cached] of partition.cached) {
+                        const cachedByFile = new Map<string, any>();
+                        queue = [];
+                        for (const group of groups.values()) {
+                            if (!group.files.length) { continue; }
+                            const { language, generatedConfig, target } = group;
+                            const placeholderState = { ...stateFor(group), reportFile: '<report>',
+                                configFile: generatedConfig ? '<config>' : effectiveUiState.configFile };
+                            const values: unknown[] = [language, target, buildCtraceArgs(placeholderState, ctraceConfig, language),
+                                generatedConfig ? fs.readFileSync(generatedConfig, 'utf8') : '', timeoutMs];
+                            const dependencies = [ctracePath, effectiveUiState.configFile];
+                            if (language === 'c') {
+                                values.push(buildStackAnalyzerArgs(placeholderState, ctraceConfig));
+                                dependencies.push(effectiveUiState.compileCommandsPath);
+                            }
+                            group.cacheKey = await analysisContextKey(values, dependencies, language === 'python' ? PYTHON_MANIFEST_GLOB : undefined);
+                            const partition = await partitionFiles(group.files, group.cacheKey);
+                            queue.push(...partition.changed);
+                            partition.cached.forEach((cached, fp) => cachedByFile.set(fp, cached));
+                        }
+                        cachedCount = cachedByFile.size;
+                        for (const [fp, cached] of cachedByFile) {
                             allSarif.push(cached.sarif);
-                            lastSarifByFile.set(fp, cached.sarif);
+                            sarifByFile.set(fp, cached.sarif);
                             updateDiagnostics(cached.sarif, diagnosticCollection, fp, false, { isIgnored });
                             if (cached.stack && cached.stack.functions.length > 0) { publishStack(cached.stack); }
                         }
@@ -392,6 +552,8 @@ export function activate(context: vscode.ExtensionContext) {
                     const step = queue.length > 0 ? 100 / queue.length : 100;
 
                     let hadToolExecutionWarning = false;
+                    // Files whose run exited 3: their findings are shown, but some tools did not run.
+                    const incompleteRuns: { file: string; tools: string[] }[] = [];
                     try {
                         for (let i = 0; i < queue.length; i++) {
                             if (token.isCancellationRequested) {
@@ -407,6 +569,9 @@ export function activate(context: vscode.ExtensionContext) {
                             }
 
                             const fp = queue[i].fsPath;
+                            const group = groupFor.get(fp)!;
+                            const language = group.language;
+                            const configFile = group.generatedConfig ?? effectiveUiState.configFile;
                             const fileName = path.basename(fp);
                             const cachedSuffix = cachedCount > 0 ? ` (${cachedCount} unchanged)` : '';
 
@@ -424,21 +589,22 @@ export function activate(context: vscode.ExtensionContext) {
                             });
 
                             // Build & run command for this file.
-                            const reportPath = createReportPath(extensionPath);
+                            const reportPath = createReportPath(scanDir);
                             const args = buildCtraceArgs({
-                                ...effectiveUiState,
+                                ...stateFor(group),
                                 reportFile: reportPath,
-                                configFile: hasConfig ? configPath : effectiveUiState.configFile,
-                            }, ctraceConfig);
-                            const { command, tempFiles } = await buildCommand(ctracePath, fp, shellQuoteArgs(args));
+                                configFile,
+                            }, ctraceConfig, language);
+                            const { command, tempFiles } = await buildCommand(ctracePath, fp, shellQuoteArgs(args), false, group.target);
                             tryDelete(reportPath);
 
                             output.appendLine(`\n${'─'.repeat(60)}`);
                             output.appendLine(`[${i + 1}/${queue.length}] ${fileName}`);
                             output.appendLine(`$ ${command}`);
-                            if (hasConfig) {
+                            const runConfig = group.generatedConfig;
+                            if (runConfig) {
                                 try {
-                                    output.appendLine(`[ctrace config] ${fs.readFileSync(configPath, 'utf8').trim()}`);
+                                    output.appendLine(`[ctrace config] ${fs.readFileSync(runConfig, 'utf8').trim()}`);
                                 } catch {}
                             }
 
@@ -450,6 +616,12 @@ export function activate(context: vscode.ExtensionContext) {
                             output.appendLine(`[exit ${exitCode ?? 0}]`);
 
                             const combined = (stdout || '') + (stderr || '');
+                            const incomplete = exitCode === EXIT_INCOMPLETE;
+                            if (incomplete) {
+                                const tools = failedTools(combined);
+                                incompleteRuns.push({ file: fileName, tools });
+                                output.appendLine(`[ctrace] Incomplete analysis of ${fileName}: ${tools.length ? `${tools.join(', ')} could not run` : 'a tool could not run'}.`);
+                            }
                             if (/(?:command not found|unrecognized command line option|cannot execute binary file|execvp: No such file or directory|can't open file '.*(?:flawfinder|ikos|tscancode|cppcheck).*':\s*\[Errno 2\] No such file or directory|\/opt\/homebrew\/bin\/cppcheck:\s*(?:No such file or directory|not found))/i.test(combined)) {
                                 hadToolExecutionWarning = true;
                                 output.appendLine('[ctrace warning] Note: one or more static analysis tools (e.g. cppcheck/flawfinder/ikos/tscancode) could not be executed by ctrace.');
@@ -488,20 +660,16 @@ export function activate(context: vscode.ExtensionContext) {
                                 // If ctrace was run with --sarif-format, ctrace >= 0.80 suppresses the stack analyzer
                                 // rendering from stdout/report-file into SARIF-only results (no function/stack metrics).
                                 // In that case, run a fast dedicated stack pass (~20ms) to retrieve the call-graph & stack metrics.
-                                if (!stackReport || stackReport.functions.length === 0) {
-                                    const isStackRequested = (
-                                        (effectiveUiState.staticEnabled !== false &&
-                                            (effectiveUiState.staticTools === undefined || effectiveUiState.staticTools.includes('ctrace_stack_analyzer'))) ||
-                                        (effectiveUiState.dynamicEnabled !== false &&
-                                            effectiveUiState.dynamicTools?.includes('ctrace_stack_analyzer'))
-                                    );
-                                    if (isStackRequested) {
+                                // The stack analyzer only reads C and C++.
+                                if (language === 'c' && (!stackReport || stackReport.functions.length === 0)) {
+                                    const fileState = stateFor(group);
+                                    if (analyzers.stack) {
                                         try {
                                             const stackArgs = buildStackAnalyzerArgs({
-                                                ...effectiveUiState,
-                                                configFile: hasConfig ? configPath : effectiveUiState.configFile,
+                                                ...fileState,
+                                                configFile,
                                             }, ctraceConfig);
-                                            const { command: stackCmd, tempFiles: stackTemp } = await buildCommand(ctracePath, fp, shellQuoteArgs(stackArgs));
+                                            const { command: stackCmd, tempFiles: stackTemp } = await buildCommand(ctracePath, fp, shellQuoteArgs(stackArgs), false, group.target);
                                             try {
                                                 const stackRes = await runCommand(stackCmd, extensionPath, token, timeoutMs);
                                                 const stackOut = (stackRes.stdout || '') + (stackRes.stderr || '');
@@ -525,10 +693,11 @@ export function activate(context: vscode.ExtensionContext) {
                             if (sarif) {
                                 normalizeSarifArtifactUris(sarif, fp);
                                 allSarif.push(sarif);
-                                lastSarifByFile.set(fp, sarif);
+                                sarifByFile.set(fp, sarif);
                                 updateDiagnostics(sarif, diagnosticCollection, fp, !scanWorkspace, { isIgnored });
-                                if (incremental && !killed && queue[i].hash) {
-                                    cacheFileAnalysis(queue[i], contextKey, { sarif, stack: fileStack });
+                                // An incomplete result is not cached: the next scan retries the file.
+                                if (incremental && !killed && !incomplete && queue[i].hash) {
+                                    cacheFileAnalysis(queue[i], group.cacheKey ?? '', { sarif, stack: fileStack, complete: true });
                                 }
                             } else if (!scanWorkspace) {
                                 // Single-file mode: report parse failure immediately
@@ -562,24 +731,42 @@ export function activate(context: vscode.ExtensionContext) {
                             return;
                         }
 
+                        lastSarifByFile = sarifByFile;
+                        lastCoverageNote = coverageNote;
                         const merged = mergeSarifDocs(allSarif);
                         const total = countVisibleResults(merged);
 
                         try {
-                            await findingsStore.save(merged);
+                            await findingsStore.save(merged, undefined, coverageNote);
                         } catch (error) {
                             output.appendLine(`[ctrace] Could not save the latest findings: ${error}`);
                         }
                         sidebarProvider.postMessage({
                             type: 'analysis-result',
-                            data: merged,
+                            data: merged, coverageNote,
                         });
 
                         const filesSuffix = (scanWorkspace && filesToAnalyze.length > 1
                             ? ` across ${filesToAnalyze.length} files`
                             : '') + (cachedCount > 0 ? ` (${cachedCount} unchanged, reused from cache)` : '');
 
-                        if (total > 0) {
+                        if (incompleteRuns.length > 0) {
+                            const tools = [...new Set(incompleteRuns.flatMap(run => run.tools))];
+                            const which = tools.length > 0 ? tools.join(', ') : 'some tools';
+                            const files = incompleteRuns.length === 1 ? incompleteRuns[0].file : `${incompleteRuns.length} files`;
+                            vscode.window.showWarningMessage(
+                                `Analysis incomplete — ${total} issue${total === 1 ? '' : 's'} found${filesSuffix}, but ${which} could not run on ${files}: their findings are missing. See the Ctrace output channel.`
+                            );
+                            sidebarProvider.postMessage({
+                                type: 'analysis-status',
+                                status: 'error',
+                                message: 'Analysis incomplete',
+                                detail: `${which} could not run on ${files}`,
+                            });
+                        } else if (coverageNote) {
+                            const issues = total ? `${total} issue${total === 1 ? '' : 's'} found` : 'no issues found by active tools';
+                            vscode.window.showWarningMessage(`Partial analysis — ${issues}${filesSuffix}. ${coverageNote}`);
+                        } else if (total > 0) {
                             vscode.window.showInformationMessage(
                                 `Analysis complete — ${total} issue${total > 1 ? 's' : ''} found${filesSuffix}.`
                             );
@@ -607,22 +794,13 @@ export function activate(context: vscode.ExtensionContext) {
                             detail: String(e),
                         });
                     } finally {
-                        if (hasConfig) {
-                            tryDelete(configPath);
-                        }
                         if (incremental) {
                             void persistAnalysisCache();
-                        }
-                        isRunning = false;
-                        sidebarProvider.postMessage({ type: 'analysis-done' });
-                        if (republishPending) {
-                            republishPending = false;
-                            void republishFindings();
                         }
                     }
                 }
             );
-        })
+        }))
     );
 
     context.subscriptions.push(
@@ -636,8 +814,19 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.commands.registerCommand('ctrace.clearAnalysisCache', async () => {
+            // A running scan would write its results back right after.
+            if (isRunning) {
+                vscode.window.showWarningMessage('An analysis is running: cancel it or wait for it to finish, then clear the cache.');
+                return;
+            }
+            // Waits for the cache load at startup and for writes still in flight.
             await clearCache();
             StackManager.instance.clear();
+            // The ignore-list listener republishes these: they must go too.
+            lastSarifByFile = new Map();
+            lastCoverageNote = undefined;
+            republishPending = false;
+            clearDiagnostics(diagnosticCollection);
             await findingsStore.clear();
             sidebarProvider.postMessage({ type: 'clear-results' });
             vscode.window.showInformationMessage('Ctrace analysis cache and saved results cleared.');
@@ -672,7 +861,9 @@ export function activate(context: vscode.ExtensionContext) {
                 'Undo'
             );
             if (action === 'Undo') {
-                await ignoreList.remove([finding.fingerprint]);
+                await ignoreList.remove([finding.fingerprint]).catch((e: Error) => {
+                    vscode.window.showErrorMessage(`Could not restore the finding: ${e.message}`);
+                });
             }
         })
     );
@@ -709,7 +900,12 @@ export function activate(context: vscode.ExtensionContext) {
                 const selected = quickPick.selectedItems.map(item => item.fingerprint);
                 quickPick.hide();
                 if (selected.length > 0) {
-                    await ignoreList.remove(selected);
+                    try {
+                        await ignoreList.remove(selected);
+                    } catch (e: any) {
+                        vscode.window.showErrorMessage(`Could not restore the findings: ${e?.message ?? e}`);
+                        return;
+                    }
                     vscode.window.showInformationMessage(`${selected.length} finding${selected.length > 1 ? 's' : ''} restored.`);
                 }
             });
@@ -719,11 +915,12 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('ctrace.focusStackFunction', async (functionName?: string) => {
+        vscode.commands.registerCommand('ctrace.focusStackFunction', async (functionName?: string, file?: string) => {
             await vscode.commands.executeCommand('workbench.view.extension.ctrace-sidebar-view');
             sidebarProvider.postMessage({
                 type: 'focus-stack-tab',
                 functionName,
+                file: typeof file === 'string' ? file : undefined,
             });
         })
     );

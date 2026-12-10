@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { cppcheckEnvironment } from './ToolPaths';
 
 export interface BuiltCommand {
     /** Shell command string to execute via cp.exec. */
@@ -24,9 +25,19 @@ export function parseAndValidateParams(raw: string): string[] {
         tokens.push(m[1].replace(/^["']|["']$/g, ''));
     }
 
-    const safe = /^--?[a-zA-Z0-9][a-zA-Z0-9._\-:/\\=,@]*$/;
+    // The name is strict. The value only has to stay free of what a shell
+    // interprets: every token is single-quoted again before use, and real
+    // paths contain spaces, parentheses, ~ (C:\Users\RUNNER~1) or accents.
+    const safeName = /^--?[a-zA-Z0-9][a-zA-Z0-9._\-]*$/;
+    const unsafeValue = /[$`;&|<>'"\r\n\0]/;
+    // Entry points are function names, never paths.
+    const functionList = /^[a-zA-Z0-9_:~,]*$/;
     for (const token of tokens) {
-        if (!safe.test(token)) {
+        const eq = token.indexOf('=');
+        const name = eq < 0 ? token : token.slice(0, eq);
+        const value = eq < 0 ? '' : token.slice(eq + 1);
+        if (!safeName.test(name) || unsafeValue.test(value)
+            || (name === '--entry-points' && !functionList.test(value))) {
             throw new Error(`Unsafe CLI parameter rejected: "${token}"`);
         }
     }
@@ -38,8 +49,25 @@ export function parseAndValidateParams(raw: string): string[] {
  * Wraps the value in single quotes and escapes any literal single quotes.
  * Only used for WSL execution paths that cannot avoid spawning a shell.
  */
-function shellEscapeArg(arg: string): string {
+export function shellEscapeArg(arg: string): string {
     return "'" + arg.replace(/'/g, "'\\''") + "'";
+}
+
+type WslExec = (args: string[], options: { encoding?: BufferEncoding; timeout: number }) => string | Buffer;
+
+let wslExec: WslExec = (args, options) => cp.execFileSync('wsl', args, options);
+
+/**
+ * Replaces the calls to wsl.exe, so the Windows command builders can be
+ * tested on any platform.
+ */
+export function setWslExecForTesting(fake: WslExec | null): void {
+    wslExec = fake ?? ((args, options) => cp.execFileSync('wsl', args, options));
+}
+
+/** The Windows builder, for tests on other platforms (with setMockWslAvailableForTesting). */
+export function buildWindowsCommandForTesting(ctracePath: string, inputFilePath: string, params: string): Promise<BuiltCommand> {
+    return buildWindowsCommand(ctracePath, inputFilePath, params, false);
 }
 
 /**
@@ -51,9 +79,9 @@ function toWslPath(winPath: string, distroName: string | null = null): string {
     try {
         const args = [
             ...(distroName ? ['-d', distroName] : []),
-            'wslpath', '-u', normalized,
+            '--exec', 'wslpath', '-u', normalized,
         ];
-        return cp.execFileSync('wsl', args, { timeout: 5000 }).toString().trim();
+        return wslExec(args, { timeout: 5000 }).toString().trim();
     } catch {
         return normalized.replace(/^([a-zA-Z]):/, (_, d) => `/mnt/${d.toLowerCase()}`);
     }
@@ -75,15 +103,21 @@ export async function buildCommand(
     ctracePath: string,
     inputFilePath: string,
     params: string,
-    compileCommands = false
+    compileCommands = false,
+    target?: ExecutionTarget
 ): Promise<BuiltCommand> {
     if (process.platform !== 'win32') {
         return buildNativeCommand(ctracePath, inputFilePath, params, compileCommands);
     }
-    return await buildWindowsCommand(ctracePath, inputFilePath, params, compileCommands);
+    return await buildWindowsCommand(ctracePath, inputFilePath, params, compileCommands, target);
 }
 
 // ─── Linux / macOS ───────────────────────────────────────────────────────────
+
+export function enterToolsDirectory(): string {
+    const dir = process.platform === 'win32' ? '"$HOME/.coretrace/tools"' : shellEscapeArg(path.join(os.homedir(), '.coretrace', 'tools'));
+    return `cd ${dir} 2>/dev/null || true; `;
+}
 
 function buildNativeCommand(
     ctracePath: string,
@@ -98,9 +132,9 @@ function buildNativeCommand(
     const extraArgs = compileCommands ? ` --compile-commands ${input}` : '';
     const toolsDir = path.posix.join(os.homedir().replace(/\\/g, '/'), '.coretrace', 'tools');
     const q = (p: string) => shellEscapeArg(`${toolsDir}/${p}`);
-    const envExports = `export CORETRACE_CPPCHECK_BIN='/opt/homebrew/bin/cppcheck' CORETRACE_IKOS_BIN=${q('ikos/src/ikos-build/bin/ikos')} CORETRACE_TSCANCODE_BIN=${q('tscancode/src/tscancode/trunk/tscancode')} CORETRACE_FLAWFINDER_SCRIPT=${q('flawfinder/src/flawfinder-build/flawfinder.py')} && `;
-    const cdTools = `cd ${shellEscapeArg(toolsDir)} 2>/dev/null || true; `;
-    const command = `${cdTools}${envExports}chmod +x ${bin} && ${bin} --input ${input}${extraArgs} ${params}`;
+    // Cppcheck is resolved like the dependency check does (ToolPaths.ts).
+    const envExports = `${cppcheckEnvironment()}export CORETRACE_IKOS_BIN=${q('ikos/src/ikos-build/bin/ikos')} CORETRACE_TSCANCODE_BIN=${q('tscancode/src/tscancode/trunk/tscancode')} CORETRACE_FLAWFINDER_SCRIPT=${q('flawfinder/src/flawfinder-build/flawfinder.py')} && `;
+    const command = `${enterToolsDirectory()}${envExports}chmod +x ${bin} && ${bin} --input ${input}${extraArgs} ${params}`;
     return { command, tempFiles: [] };
 }
 
@@ -117,6 +151,33 @@ function parseWslUNC(p: string): { distro: string; internalPath: string } | null
         return { distro: distroMatch[1], internalPath: '/' + distroMatch[2] + '/' + distroMatch[3] };
     }
     return null;
+}
+
+/**
+ * The WSL distribution a scan of these paths runs in: the one named by a
+ * WSL path (\\wsl$\Debian\...) when it is not the default one, else null
+ * for the default distribution. Same rule as trySmartDistroExecution(), so
+ * the analyzers are checked and installed where they will run.
+ */
+export function executionDistro(...paths: (string | undefined)[]): string | null {
+    const detected = paths.map(p => p ? parseWslUNC(p) : null).find(Boolean)?.distro;
+    if (!detected) { return null; }
+    try {
+        const clean = (s: string) => s.replace(/[\u0000-\u001F\u007F-\u009F\uFEFF\uFFFD]/g, '').trim();
+        const lines = wslExec(['-l', '-v'], { encoding: 'utf16le', timeout: 5000 }).toString().split(/[\r\n]+/).filter(l => l.trim());
+        let defaultDistro = '';
+        let matched = '';
+        for (const line of lines) {
+            if (line.includes('NAME') && line.includes('STATE')) { continue; }
+            const name = clean(line.replace('*', '').trim().split(/\s+/)[0] ?? '');
+            if (line.trim().startsWith('*')) { defaultDistro = name; }
+            if (name.toLowerCase() === detected.toLowerCase()) { matched = name; }
+        }
+        if (!matched || matched === defaultDistro) { return null; }
+        return resolveDistroName(matched);
+    } catch {
+        return null;
+    }
 }
 
 let cachedWslAvailable: { result: boolean; timestamp: number } | null = null;
@@ -142,7 +203,7 @@ export function isWslAvailable(): boolean {
         return cachedWslAvailable.result;
     }
     try {
-        const stdout = cp.execFileSync('wsl', ['-l', '-q'], { encoding: 'utf16le', timeout: 5000 });
+        const stdout = wslExec(['-l', '-q'], { encoding: 'utf16le', timeout: 5000 }).toString();
         const clean = stdout.replace(/[\u0000-\u001F\u007F-\u009F\uFEFF\uFFFD]/g, '').trim();
         const available = Boolean(clean) && !/no installed distributions|no distribution/i.test(clean);
         cachedWslAvailable = { result: available, timestamp: now };
@@ -157,7 +218,8 @@ async function buildWindowsCommand(
     ctracePath: string,
     inputFilePath: string,
     params: string,
-    compileCommands = false
+    compileCommands: boolean,
+    target = windowsExecutionTarget(ctracePath, inputFilePath)
 ): Promise<BuiltCommand> {
     if (!isWslAvailable()) {
         throw new Error('Windows Subsystem for Linux (WSL) is required to run Ctrace on Windows. Please install WSL (run "wsl --install" or visit https://learn.microsoft.com/windows/wsl/install).');
@@ -165,35 +227,25 @@ async function buildWindowsCommand(
 
     const tempFiles: string[] = [];
 
-    const binWsl = parseWslUNC(ctracePath);
-    const inputWsl = parseWslUNC(inputFilePath);
-    const detectedDistro = binWsl?.distro ?? inputWsl?.distro;
-
-    if (detectedDistro) {
-        const result = trySmartDistroExecution(ctracePath, inputFilePath, params, detectedDistro, binWsl, inputWsl, compileCommands);
-        if (result) {
-            return await writeWslScript(result.script, result.distro, tempFiles);
-        }
+    if (target.uncDistro) {
+        const script = buildDistroScript(ctracePath, inputFilePath, params, target, compileCommands);
+        return await writeWslScript(script, target.distro, tempFiles);
     }
 
     // Fallback: copy files to Windows temp folder, run via default WSL distro
     return await buildFallbackCommand(ctracePath, inputFilePath, params, tempFiles, compileCommands);
 }
 
-function trySmartDistroExecution(
-    ctracePath: string,
-    inputFilePath: string,
-    params: string,
-    detectedDistro: string,
-    binWsl: { distro: string; internalPath: string } | null,
-    inputWsl: { distro: string; internalPath: string } | null,
-    compileCommands: boolean
-): { script: string; distro: string | null } | null {
+/**
+ * The WSL distribution named in a `\\wsl$\<distro>\…` path, if reachable:
+ * `distro` is null for the default one, else its sanitized name.
+ */
+function matchWslDistro(detectedDistro: string): { distro: string | null } | null {
     try {
         const clean = (s: string) => s.replace(/[\u0000-\u001F\u007F-\u009F\uFEFF\uFFFD]/g, '').trim();
         // execFileSync avoids spawning a shell (cmd.exe); encoding:'utf16le' is
         // supported by Node's execFileSync just as it is by execSync.
-        const stdout = cp.execFileSync('wsl', ['-l', '-v'], { encoding: 'utf16le', timeout: 5000 });
+        const stdout = wslExec(['-l', '-v'], { encoding: 'utf16le', timeout: 5000 }).toString();
         const lines = stdout.split(/[\r\n]+/).filter(l => l.trim());
 
         let defaultDistro = '';
@@ -212,50 +264,87 @@ function trySmartDistroExecution(
         }
 
         if (!matchedDistro) { return null; }
-
-        const isDefault = matchedDistro === defaultDistro;
-        const safeDistroName = isDefault ? null : resolveDistroName(matchedDistro);
-        if (!isDefault && safeDistroName === null) { return null; }
-
-        const resolvePath = (origPath: string, wsl: { distro: string; internalPath: string } | null): string => {
-            if (wsl?.distro === detectedDistro) { return wsl.internalPath; }
-            return toWslPath(origPath, isDefault ? null : safeDistroName);
-        };
-
-        const finalBin = binWsl?.distro === detectedDistro ? binWsl.internalPath : resolvePath(ctracePath, binWsl);
-        const finalInput = inputWsl?.distro === detectedDistro ? inputWsl.internalPath : resolvePath(inputFilePath, inputWsl);
-
-        const validatedParamsTokens = parseAndValidateParams(params).map(token => {
-            const eqIndex = token.indexOf('=');
-            if (eqIndex > 0) {
-                const key = token.substring(0, eqIndex);
-                const val = token.substring(eqIndex + 1);
-                const wsl = parseWslUNC(val);
-                if (wsl || val.match(/^[a-zA-Z]:[\\/]/)) {
-                    const finalVal = wsl?.distro === detectedDistro ? wsl.internalPath : resolvePath(val, wsl);
-                    return `${key}=${finalVal}`;
-                }
-            }
-            return token;
-        });
-        const validatedParams = validatedParamsTokens.map(shellEscapeArg).join(' ');
-
-        const extraArgs = compileCommands ? ` --compile-commands ${shellEscapeArg(finalInput)}` : '';
-
-        const libDir = getLibDirForBinary(ctracePath);
-        let libEnv = '';
-        if (libDir) {
-            const wslLib = binWsl?.distro === detectedDistro
-                ? path.posix.join(path.posix.dirname(binWsl.internalPath), '..', 'lib')
-                : resolvePath(libDir, null);
-            libEnv = `export LD_LIBRARY_PATH=${shellEscapeArg(wslLib)}:"$LD_LIBRARY_PATH" && `;
-        }
-
-        const script = `${wslToolEnvironment()}${libEnv}chmod +x ${shellEscapeArg(finalBin)} && ${shellEscapeArg(finalBin)} --input ${shellEscapeArg(finalInput)}${extraArgs} ${validatedParams}`;
-        return { script, distro: isDefault ? null : safeDistroName };
+        if (matchedDistro === defaultDistro) { return { distro: null }; }
+        const distro = resolveDistroName(matchedDistro);
+        return distro === null ? null : { distro };
     } catch {
         return null;
     }
+}
+
+/** The WSL distribution named in a path, if any. */
+export function wslDistroOf(p: string): string | undefined {
+    return parseWslUNC(p)?.distro;
+}
+
+export interface ExecutionTarget {
+    binary: string;
+    distro: string | null;
+    /** Includes the default distro's name when the command uses its UNC path. */
+    uncDistro?: string;
+}
+
+export function pathInExecutionTarget(file: string, target: ExecutionTarget): string {
+    return process.platform === 'win32' ? pathInWsl(file, target) : file;
+}
+
+function pathInWsl(file: string, target: ExecutionTarget): string {
+    const unc = parseWslUNC(file);
+    if (unc && unc.distro.toLowerCase() === target.uncDistro?.toLowerCase()) { return unc.internalPath; }
+    if (!unc && path.posix.isAbsolute(file)) { return file; }
+    return toWslPath(file, target.distro);
+}
+
+/**
+ * Where buildCommand runs ctrace for this input: the WSL distribution (null:
+ * the default one, or the host off Windows) and the path of ctrace there.
+ */
+export function executionTarget(ctracePath: string, inputFilePath: string): ExecutionTarget {
+    if (process.platform !== 'win32') { return { distro: null, binary: ctracePath }; }
+    return windowsExecutionTarget(ctracePath, inputFilePath);
+}
+
+function windowsExecutionTarget(ctracePath: string, inputFilePath: string): ExecutionTarget {
+    const binWsl = parseWslUNC(ctracePath);
+    const detectedDistro = binWsl?.distro ?? parseWslUNC(inputFilePath)?.distro;
+    const target = detectedDistro ? matchWslDistro(detectedDistro) : null;
+    if (target) {
+        const binary = binWsl && binWsl.distro === detectedDistro ? binWsl.internalPath : toWslPath(ctracePath, target.distro);
+        return { distro: target.distro, binary, uncDistro: detectedDistro };
+    }
+    // The fallback runs a copy of ctrace from /tmp, with no release next to it.
+    return { distro: null, binary: '/tmp/ctrace' };
+}
+
+function buildDistroScript(
+    ctracePath: string,
+    inputFilePath: string,
+    params: string,
+    target: ExecutionTarget,
+    compileCommands: boolean
+): string {
+    const finalInput = pathInWsl(inputFilePath, target);
+    const validatedParamsTokens = parseAndValidateParams(params).map(token => {
+        const eqIndex = token.indexOf('=');
+        if (eqIndex < 0) { return token; }
+        const val = token.slice(eqIndex + 1);
+        if (parseWslUNC(val) || /^[a-zA-Z]:[\\/]/.test(val)) {
+            return token.slice(0, eqIndex + 1) + pathInWsl(val, target);
+        }
+        return token;
+    });
+    const validatedParams = validatedParamsTokens.map(shellEscapeArg).join(' ');
+
+    const extraArgs = compileCommands ? ` --compile-commands ${shellEscapeArg(finalInput)}` : '';
+
+    const libDir = getLibDirForBinary(ctracePath);
+    let libEnv = '';
+    if (libDir) {
+        const wslLib = pathInWsl(libDir, target);
+        libEnv = `export LD_LIBRARY_PATH=${shellEscapeArg(wslLib)}:"$LD_LIBRARY_PATH" && `;
+    }
+
+    return `${wslToolEnvironment()}${libEnv}chmod +x ${shellEscapeArg(target.binary)} && ${shellEscapeArg(target.binary)} --input ${shellEscapeArg(finalInput)}${extraArgs} ${validatedParams}`;
 }
 
 /**
@@ -272,7 +361,7 @@ function resolveDistroName(distro: string): string | null {
     const safeDistro = distro.replace(/["'`\\]/g, '');
     if (!safeDistro) { return null; }
     try {
-        cp.execFileSync('wsl', ['-d', safeDistro, 'true'], { timeout: 5000 });
+        wslExec(['-d', safeDistro, 'true'], { timeout: 5000 });
         return safeDistro;
     } catch {
         // fall through
@@ -305,12 +394,7 @@ async function buildFallbackCommand(
     const tempBin   = path.join(os.tmpdir(), `ctrace-bin-${stamp}`);
     const lBin      = `/tmp/ctrace-${stamp}`;
 
-    await fs.promises.copyFile(ctracePath, tempBin);
-    tempFiles.push(tempBin);
-
-    const wBin = toWslPath(tempBin);
-    const wInput = toWslPath(inputFilePath);
-
+    // Validated before the CLI is copied: a rejected argument leaves nothing behind.
     const validatedParamsTokens = parseAndValidateParams(params).map(token => {
         const eqIndex = token.indexOf('=');
         if (eqIndex > 0) {
@@ -323,18 +407,40 @@ async function buildFallbackCommand(
         return token;
     });
     const validatedParams = validatedParamsTokens.map(shellEscapeArg).join(' ');
+
+    await fs.promises.copyFile(ctracePath, tempBin);
+    tempFiles.push(tempBin);
+    try {
+        return await finishFallbackCommand(ctracePath, inputFilePath, validatedParams, tempBin, lBin, tempFiles, compileCommands);
+    } catch (error) {
+        await Promise.all(tempFiles.map(file => fs.promises.unlink(file).catch(() => { /* already gone */ })));
+        throw error;
+    }
+}
+
+async function finishFallbackCommand(
+    ctracePath: string,
+    inputFilePath: string,
+    validatedParams: string,
+    tempBin: string,
+    lBin: string,
+    tempFiles: string[],
+    compileCommands: boolean
+): Promise<BuiltCommand> {
+    const wBin = toWslPath(tempBin);
+    const wInput = toWslPath(inputFilePath);
     const extraArgs = compileCommands ? ` --compile-commands ${shellEscapeArg(wInput)}` : '';
 
     const libDir = getLibDirForBinary(ctracePath);
     const libEnv = libDir ? `export LD_LIBRARY_PATH=${shellEscapeArg(toWslPath(libDir))}:"$LD_LIBRARY_PATH" && ` : '';
 
-    const script = `${wslToolEnvironment()}${libEnv}cp ${shellEscapeArg(wBin)} ${shellEscapeArg(lBin)} && chmod +x ${shellEscapeArg(lBin)} && ${shellEscapeArg(lBin)} --input ${shellEscapeArg(wInput)}${extraArgs} ${validatedParams}; rm -f ${shellEscapeArg(lBin)}`;
+    const script = `${wslToolEnvironment()}${libEnv}cp ${shellEscapeArg(wBin)} ${shellEscapeArg(lBin)} && chmod +x ${shellEscapeArg(lBin)} && ${shellEscapeArg(lBin)} --input ${shellEscapeArg(wInput)}${extraArgs} ${validatedParams}; status=$?; rm -f ${shellEscapeArg(lBin)}; exit "$status"`;
     return await writeWslScript(script, null, tempFiles);
 }
 
 function wslToolEnvironment(): string {
     const toolsDir = '$HOME/.coretrace/tools';
-    return `cd "${toolsDir}" 2>/dev/null || true; export CORETRACE_CPPCHECK_BIN=/opt/homebrew/bin/cppcheck CORETRACE_IKOS_BIN="${toolsDir}/ikos/src/ikos-build/bin/ikos" CORETRACE_TSCANCODE_BIN="${toolsDir}/tscancode/src/tscancode/trunk/tscancode" CORETRACE_FLAWFINDER_SCRIPT="${toolsDir}/flawfinder/src/flawfinder-build/flawfinder.py" && `;
+    return `${enterToolsDirectory()}${cppcheckEnvironment()}export CORETRACE_IKOS_BIN="${toolsDir}/ikos/src/ikos-build/bin/ikos" CORETRACE_TSCANCODE_BIN="${toolsDir}/tscancode/src/tscancode/trunk/tscancode" CORETRACE_FLAWFINDER_SCRIPT="${toolsDir}/flawfinder/src/flawfinder-build/flawfinder.py" && `;
 }
 
 async function writeWslScript(script: string, distro: string | null, tempFiles: string[]): Promise<BuiltCommand> {
