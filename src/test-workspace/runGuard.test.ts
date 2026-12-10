@@ -56,16 +56,20 @@ suite('Run Analysis guard', function () {
         let release!: () => void;
         gate = new Promise(resolve => { release = resolve; });
         const first = run(path.join(root, 'sample.c'));
-        await sleep(300);
-        const launchedByFirst = launched.length;
-        assert.ok(launchedByFirst > 0, 'the first run should have started ctrace');
+        try {
+            // Setup goes through wsl.exe on Windows, which can take seconds.
+            for (let waited = 0; launched.length === 0 && waited < 20000; waited += 100) { await sleep(100); }
+            const launchedByFirst = launched.length;
+            assert.ok(launchedByFirst > 0, 'the first run should have started ctrace');
 
-        // Returns at once instead of waiting for, or racing, the first run.
-        await run(path.join(root, 'sample.c'));
-        assert.strictEqual(launched.length, launchedByFirst, 'the second request launched ctrace');
-
-        release();
-        await first;
+            // Returns at once instead of waiting for, or racing, the first run.
+            await run(path.join(root, 'sample.c'));
+            assert.strictEqual(launched.length, launchedByFirst, 'the second request launched ctrace');
+        } finally {
+            // A failed assertion must not leave the first run, and the guard, held.
+            release();
+            await first;
+        }
     });
 
     test('two requests sent together run once', async () => {
