@@ -40,7 +40,8 @@ suite('Clear Analysis Cache', function () {
     const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
     const run = () => vscode.commands.executeCommand('ctrace.runAnalysis', {
         filePath: sample,
-        uiState: { staticEnabled: false, staticTools: [], dynamicEnabled: false, dynamicTools: [] },
+        // A run needs one tool: invoked alone, it skips the C dependency check and its prompt.
+        uiState: { staticEnabled: false, staticTools: [], dynamicEnabled: false, dynamicTools: [], invokedTools: ['ctrace_stack_analyzer'] },
     });
 
     suiteSetup(async () => {

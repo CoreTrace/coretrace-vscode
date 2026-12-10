@@ -21,8 +21,9 @@ suite('Run Analysis guard', function () {
     let launched: string[] = [];
     let gate: Promise<void> | undefined;
 
-    const staticOff = { staticEnabled: false, staticTools: [], dynamicEnabled: false, dynamicTools: [] };
-    const run = (filePath: string, uiState: object = staticOff) =>
+    // A run needs one tool: invoked alone, it skips the C dependency check and its prompt.
+    const stackOnly = { staticEnabled: false, staticTools: [], dynamicEnabled: false, dynamicTools: [], invokedTools: ['ctrace_stack_analyzer'] };
+    const run = (filePath: string, uiState: object = stackOnly) =>
         vscode.commands.executeCommand('ctrace.runAnalysis', { filePath, uiState });
     const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -73,16 +74,18 @@ suite('Run Analysis guard', function () {
     });
 
     test('two requests sent together run once', async () => {
+        await run(path.join(root, 'sample.c'));
+        const perRun = launched.length;
+        launched = [];
         await Promise.all([run(path.join(root, 'sample.c')), run(path.join(root, 'sample.c'))]);
-        // One ctrace launch per run with these settings (no stack pass). Counting
-        // --sarif-format would miss Windows, where the arguments are in a WSL script.
-        assert.strictEqual(launched.length, 1, launched.join('\n'));
+        // Counting launches, not --sarif-format: on Windows the arguments are in a WSL script.
+        assert.strictEqual(launched.length, perRun, launched.join('\n'));
     });
 
     test('a setup step that fails releases the guard, and the next run works', async () => {
         // Automatic entry points open the file: a missing one makes setup throw.
         const missing = path.join(root, 'deleted-before-setup.c');
-        await run(missing, { ...staticOff, autoEntryPoints: true });
+        await run(missing, { ...stackOnly, autoEntryPoints: true });
         assert.deepStrictEqual(launched, []);
 
         await run(path.join(root, 'sample.c'));
