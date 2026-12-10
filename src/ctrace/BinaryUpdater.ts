@@ -14,6 +14,27 @@ const REPO_LATEST_RELEASE_URL = 'https://api.github.com/repos/CoreTrace/coretrac
 
 let updatePromise: Promise<string | null> | null = null;
 
+/** Why the last attempt to get a CLI failed, for a fresh install that has none. */
+export interface BinaryProblem {
+    kind: 'release-lookup' | 'no-asset' | 'download';
+    message: string;
+}
+
+let lastProblem: BinaryProblem | undefined;
+
+export function getLastBinaryProblem(): BinaryProblem | undefined {
+    return lastProblem;
+}
+
+let fetchImpl: typeof fetch = (input, init) => fetch(input, init);
+
+/** Replaces the HTTP client, so tests can answer like GitHub without the network. */
+export function setFetchForTesting(fake: typeof fetch | undefined): void {
+    fetchImpl = fake ?? ((input, init) => fetch(input, init));
+}
+
+class ReleaseLookupError extends Error {}
+
 export function isUpdatingBinary(): boolean {
     return updatePromise !== null;
 }
@@ -24,11 +45,19 @@ export function setBinaryUpdateListener(listener: (msg: string) => void) {
     progressListener = listener;
 }
 
-export async function ensureBinary(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<string | null> {
+/**
+ * @param options.force Check GitHub now, even within the backoff after a failed
+ *                      check (the user asked to retry).
+ */
+export async function ensureBinary(
+    context: vscode.ExtensionContext,
+    output: vscode.OutputChannel,
+    options: { force?: boolean } = {}
+): Promise<string | null> {
     if (updatePromise) {
         return updatePromise;
     }
-    updatePromise = doEnsureBinary(context, output).finally(() => {
+    updatePromise = doEnsureBinary(context, output, options.force === true).finally(() => {
         updatePromise = null;
         if (progressListener) {
             progressListener('__done__');
@@ -37,7 +66,7 @@ export async function ensureBinary(context: vscode.ExtensionContext, output: vsc
     return updatePromise;
 }
 
-async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<string | null> {
+async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.OutputChannel, force: boolean): Promise<string | null> {
     // 1. If binary is bundled with the extension (e.g. Target-Platform Marketplace package)
     const bundledBinary = await locateBinary(context.extensionUri.fsPath);
     if (bundledBinary) {
@@ -48,6 +77,7 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
     const binDir = path.join(globalStorage, 'bin');
 
     await fs.promises.mkdir(binDir, { recursive: true });
+    await recoverInterruptedUpdate(binDir);
 
     const downloadedBinaryPath = await getExtractedBinaryPath(binDir);
     const lastCheck = context.globalState.get<number>('coretrace-last-update-check') || 0;
@@ -65,18 +95,26 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
 
     // When there is no cached binary, keep retrying with a short backoff.
     // This avoids a 12-hour lockout if the very first download fails.
-    if (!downloadedBinaryPath && now - lastFailedCheck < FAILURE_BACKOFF) {
+    // The reason of that failure, in lastProblem, stays valid meanwhile.
+    if (!force && !downloadedBinaryPath && now - lastFailedCheck < FAILURE_BACKOFF) {
         output.appendLine('Skipping update check due to recent failure backoff.');
         return await locateBinaryOnPath();
     }
 
+    lastProblem = undefined;
+    let stage: BinaryProblem['kind'] = 'release-lookup';
     try {
-        const response = await fetch(REPO_LATEST_RELEASE_URL, {
-            headers: { 'User-Agent': 'vscode-coretrace' },
-            signal: AbortSignal.timeout(5000)
-        });
+        let response: Response;
+        try {
+            response = await fetchImpl(REPO_LATEST_RELEASE_URL, {
+                headers: githubHeaders(),
+                signal: AbortSignal.timeout(5000)
+            });
+        } catch (error) {
+            throw new ReleaseLookupError(`GitHub could not be reached (${(error as Error).message}).`);
+        }
         if (!response.ok) {
-            throw new Error(`Failed to check releases: HTTP ${response.status}`);
+            throw new ReleaseLookupError(await describeGitHubFailure(response));
         }
         const release = await response.json() as { tag_name: string; assets: any[] };
         const latestVersion = release.tag_name;
@@ -87,6 +125,7 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
         if (latestVersion !== currentVersion || !cachedBinaryPath) {
             const assetInfo = getAssetForPlatform(release.assets);
             if (assetInfo) {
+                stage = 'download';
                 output.appendLine(`Selected release asset: ${assetInfo.name}`);
                 if (progressListener) { progressListener("0%"); }
                 await vscode.window.withProgress({
@@ -104,6 +143,10 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
                 });
             } else {
                 output.appendLine(`No GitHub release asset found for platform ${process.platform} arch ${process.arch}`);
+                lastProblem = {
+                    kind: 'no-asset',
+                    message: `CoreTrace ${latestVersion} has no prebuilt binary for ${process.platform} ${process.arch}.`,
+                };
             }
         }
 
@@ -115,6 +158,10 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
         
     } catch (err: any) {
         output.appendLine(`Failed to check for CoreTrace updates: ${err.message}`);
+        lastProblem = {
+            kind: err instanceof ReleaseLookupError ? 'release-lookup' : stage,
+            message: err.message,
+        };
         await context.globalState.update('coretrace-last-failed-update-check', now);
 
         // Keep old behaviour only when we already have a working cached binary.
@@ -129,6 +176,41 @@ async function doEnsureBinary(context: vscode.ExtensionContext, output: vscode.O
 
     // Bundled was already checked at the top; last resort is a user-installed ctrace.
     return await locateBinaryOnPath();
+}
+
+function githubHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { 'User-Agent': 'vscode-coretrace' };
+    // An authenticated request gets a much higher rate limit.
+    if (process.env.GITHUB_TOKEN) { headers.Authorization = `token ${process.env.GITHUB_TOKEN}`; }
+    return headers;
+}
+
+/**
+ * Turns a failed GitHub API answer into something a user can act on: the
+ * status, GitHub's own message, and when the rate limit lets them retry.
+ */
+export async function describeGitHubFailure(response: Response): Promise<string> {
+    let detail = '';
+    try {
+        const body = await response.text();
+        try {
+            const message = (JSON.parse(body) as { message?: unknown }).message;
+            detail = typeof message === 'string' ? message : '';
+        } catch {
+            detail = body.trim().slice(0, 200);
+        }
+    } catch { /* no body */ }
+
+    const parts = [`GitHub answered HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}${detail ? `: ${detail}` : ''}.`];
+    const remaining = response.headers.get('x-ratelimit-remaining');
+    const reset = Number(response.headers.get('x-ratelimit-reset'));
+    const retryAfter = Number(response.headers.get('retry-after'));
+    if (remaining === '0' && Number.isFinite(reset) && reset > 0) {
+        parts.push(`The API rate limit of this network is used up until ${new Date(reset * 1000).toLocaleTimeString()}; setting GITHUB_TOKEN raises it.`);
+    } else if (Number.isFinite(retryAfter) && retryAfter > 0) {
+        parts.push(`GitHub asks to retry in ${retryAfter} s.`);
+    }
+    return parts.join(' ');
 }
 
 const ARCHIVE_EXTENSIONS: Record<string, string[]> = {
@@ -220,7 +302,7 @@ export async function downloadAndExtract(url: string, assetName: string, destDir
 
     let response: Response;
     try {
-        response = await fetch(url, { headers, signal: controller.signal });
+        response = await fetchImpl(url, { headers, signal: controller.signal });
     } catch (error) {
         clearTimeout(timeoutId);
         throw error;
@@ -257,8 +339,6 @@ export async function downloadAndExtract(url: string, assetName: string, destDir
     const tmpDir = path.join(destDir, `tmp-${timestamp}`);
     await fs.promises.mkdir(tmpDir, { recursive: true });
 
-    const candidates = ['ctrace', 'coretrace', 'ctrace.exe', 'coretrace.exe'];
-
     try {
         if (assetName.toLowerCase().endsWith('.dmg')) {
             // hdiutil cannot read from a stream: save the image, then mount it.
@@ -281,38 +361,7 @@ export async function downloadAndExtract(url: string, assetName: string, destDir
 
         if (progressListener) { progressListener("Finishing..."); }
 
-        // Move the extracted layout (bin, lib, config, libexec) into destDir so ctrace can resolve its shared
-        // libraries via INSTALL_RPATH "$ORIGIN/../lib" (Linux) or "@loader_path/../lib" (macOS)
-        for (const folder of INSTALL_FOLDERS) {
-            const src = path.join(tmpDir, folder);
-            const dst = path.join(destDir, folder);
-            if (fs.existsSync(src)) {
-                await fs.promises.rm(dst, { recursive: true, force: true }).catch(() => {});
-                await fs.promises.rename(src, dst);
-            }
-        }
-
-        // Also check if any standalone binary was extracted at root of tmpDir
-        for (const name of candidates) {
-            const srcFile = path.join(tmpDir, name);
-            if (fs.existsSync(srcFile)) {
-                const dstBinDir = path.join(destDir, 'bin');
-                await fs.promises.mkdir(dstBinDir, { recursive: true });
-                const dstFile = path.join(dstBinDir, name);
-                await fs.promises.unlink(dstFile).catch(() => {});
-                await fs.promises.rename(srcFile, dstFile);
-            }
-        }
-
-        const finalBinPath = await getExtractedBinaryPath(destDir);
-        if (!finalBinPath) {
-            throw new Error("Could not find ctrace/coretrace binary inside the downloaded archive.");
-        }
-
-        // Make it executable if on linux/mac
-        if (process.platform !== 'win32') {
-            await fs.promises.chmod(finalBinPath, 0o755);
-        }
+        await installStagedRelease(tmpDir, destDir);
     } finally {
         clearTimeout(timeoutId);
         try {
@@ -320,6 +369,117 @@ export async function downloadAndExtract(url: string, assetName: string, destDir
         } catch (e) {
             // Ignore removal errors
         }
+    }
+}
+
+const BINARY_NAMES = ['ctrace', 'coretrace', 'ctrace.exe', 'coretrace.exe'];
+const PREVIOUS_PREFIX = 'previous-';
+
+type RenameFn = (from: string, to: string) => Promise<void>;
+
+/**
+ * Replaces the installed release in `destDir` with the one extracted in
+ * `stagedDir`, without ever leaving a broken installation:
+ * 1. the staged release is checked first: without a CLI, nothing is touched;
+ * 2. the installed folders are moved aside, then the staged ones moved in;
+ * 3. on any failure the new folders are removed and the old ones put back,
+ *    so the previous CLI keeps running with its own libraries.
+ * The moved-aside copy is deleted only once the new layout is complete, and
+ * recoverInterruptedUpdate() restores it if the process dies in between.
+ *
+ * @param rename Replaceable in tests, to fail partway through.
+ */
+export async function installStagedRelease(
+    stagedDir: string,
+    destDir: string,
+    rename: RenameFn = (from, to) => fs.promises.rename(from, to)
+): Promise<string> {
+    // A release can ship its CLI at the root instead of in bin/.
+    for (const name of BINARY_NAMES) {
+        const loose = path.join(stagedDir, name);
+        if (fs.existsSync(loose)) {
+            await fs.promises.mkdir(path.join(stagedDir, 'bin'), { recursive: true });
+            await fs.promises.rename(loose, path.join(stagedDir, 'bin', name));
+        }
+    }
+
+    const stagedBinary = BINARY_NAMES.map(name => path.join(stagedDir, 'bin', name)).find(isNonEmptyFile);
+    if (!stagedBinary) {
+        throw new Error('Could not find the ctrace binary inside the downloaded archive. The installed version was kept.');
+    }
+    if (process.platform !== 'win32') {
+        await fs.promises.chmod(stagedBinary, 0o755);
+    }
+
+    const backupDir = path.join(destDir, `${PREVIOUS_PREFIX}${Date.now()}`);
+    await fs.promises.mkdir(backupDir, { recursive: true });
+    const movedAside: string[] = [];
+    const installed: string[] = [];
+    try {
+        for (const folder of INSTALL_FOLDERS) {
+            if (fs.existsSync(path.join(destDir, folder))) {
+                await rename(path.join(destDir, folder), path.join(backupDir, folder));
+                movedAside.push(folder);
+            }
+        }
+        // Move the extracted layout (bin, lib, config, libexec) into destDir so ctrace can resolve its shared
+        // libraries via INSTALL_RPATH "$ORIGIN/../lib" (Linux) or "@loader_path/../lib" (macOS)
+        for (const folder of INSTALL_FOLDERS) {
+            if (fs.existsSync(path.join(stagedDir, folder))) {
+                await rename(path.join(stagedDir, folder), path.join(destDir, folder));
+                installed.push(folder);
+            }
+        }
+    } catch (error) {
+        for (const folder of installed) {
+            await fs.promises.rm(path.join(destDir, folder), { recursive: true, force: true }).catch(() => { /* best effort */ });
+        }
+        for (const folder of movedAside) {
+            await fs.promises.rm(path.join(destDir, folder), { recursive: true, force: true }).catch(() => { /* best effort */ });
+            await fs.promises.rename(path.join(backupDir, folder), path.join(destDir, folder));
+        }
+        await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => { /* best effort */ });
+        throw new Error(`Could not install the new CoreTrace release (${(error as Error).message}). The installed version was kept.`);
+    }
+
+    await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => { /* deleted at the next start */ });
+    return path.join(destDir, 'bin', path.basename(stagedBinary));
+}
+
+/**
+ * Finishes an update interrupted between moving the old release aside and
+ * deleting it: the old one is restored if the new one is not complete.
+ */
+export async function recoverInterruptedUpdate(destDir: string): Promise<void> {
+    let entries: string[];
+    try {
+        entries = (await fs.promises.readdir(destDir)).filter(name => name.startsWith(PREVIOUS_PREFIX)).sort();
+    } catch {
+        return;
+    }
+    if (entries.length === 0) { return; }
+    const current = BINARY_NAMES.some(name => isNonEmptyFile(path.join(destDir, 'bin', name)));
+    for (const entry of entries) {
+        const backupDir = path.join(destDir, entry);
+        const latest = entry === entries[entries.length - 1];
+        if (!current && latest) {
+            for (const folder of INSTALL_FOLDERS) {
+                if (fs.existsSync(path.join(backupDir, folder))) {
+                    await fs.promises.rm(path.join(destDir, folder), { recursive: true, force: true });
+                    await fs.promises.rename(path.join(backupDir, folder), path.join(destDir, folder));
+                }
+            }
+        }
+        await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => { /* retried at the next start */ });
+    }
+}
+
+function isNonEmptyFile(file: string): boolean {
+    try {
+        const stat = fs.statSync(file);
+        return stat.isFile() && stat.size > 0;
+    } catch {
+        return false;
     }
 }
 
