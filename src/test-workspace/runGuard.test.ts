@@ -70,8 +70,9 @@ suite('Run Analysis guard', function () {
 
     test('two requests sent together run once', async () => {
         await Promise.all([run(path.join(root, 'sample.c')), run(path.join(root, 'sample.c'))]);
-        const sarifRuns = launched.filter(command => command.includes('--sarif-format'));
-        assert.strictEqual(sarifRuns.length, 1, launched.join('\n'));
+        // One ctrace launch per run with these settings (no stack pass). Counting
+        // --sarif-format would miss Windows, where the arguments are in a WSL script.
+        assert.strictEqual(launched.length, 1, launched.join('\n'));
     });
 
     test('a setup step that fails releases the guard, and the next run works', async () => {
