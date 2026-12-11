@@ -38,11 +38,16 @@ jobs:
       - name: Run tests (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a --server-args="-screen 0 1024x768x24" npm test
+        env:
+          # Also download the latest ctrace release and run the real-CLI tests against it.
+          CORETRACE_E2E_DOWNLOAD: '1'
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Run tests (Windows/macOS)
         if: runner.os != 'Linux'
         run: npm test
         env:
-          # On macOS, also download the latest ctrace release and run it.
+          # Also download the latest ctrace release and run the real-CLI tests against it
+          # (Windows skips them: ctrace runs through WSL there).
           CORETRACE_E2E_DOWNLOAD: '1'
           GITHUB_TOKEN: ${{ github.token }}
