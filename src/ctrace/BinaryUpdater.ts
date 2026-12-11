@@ -272,13 +272,35 @@ export const INSTALL_FOLDERS = ['bin', 'lib', 'config', 'libexec'];
 export async function extractDmg(dmgPath: string, targetDir: string): Promise<void> {
     const mountPoint = path.join(path.dirname(dmgPath), 'mnt');
     await fs.promises.mkdir(mountPoint, { recursive: true });
-    await execFileAsync('hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mountPoint, dmgPath]);
+    await attachDmg(dmgPath, mountPoint);
     try {
         const source = await dmgContentRoot(mountPoint);
         // ditto keeps symlinks and permissions, which the dylibs rely on.
         await execFileAsync('ditto', [source, targetDir]);
     } finally {
         await execFileAsync('hdiutil', ['detach', mountPoint, '-force']).catch(() => { /* already unmounted */ });
+    }
+}
+
+/** Delays between attempts when hdiutil reports a transient failure. */
+export const DMG_ATTACH_RETRY_DELAYS_MS = [1000, 3000, 6000];
+
+/**
+ * hdiutil sometimes fails with "Resource temporarily unavailable" while
+ * the disk image service is busy (seen on fresh macOS machines): such
+ * failures are retried, any other one is reported at once.
+ */
+async function attachDmg(dmgPath: string, mountPoint: string): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await execFileAsync('hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mountPoint, dmgPath]);
+            return;
+        } catch (err) {
+            const message = `${(err as { stderr?: unknown }).stderr ?? ''} ${(err as Error).message ?? ''}`;
+            const delay = DMG_ATTACH_RETRY_DELAYS_MS[attempt];
+            if (delay === undefined || !/temporarily unavailable/i.test(message)) { throw err; }
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
     }
 }
 
