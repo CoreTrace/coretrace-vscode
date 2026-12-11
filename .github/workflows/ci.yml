@@ -43,6 +43,11 @@ jobs:
           CORETRACE_E2E_DOWNLOAD: '1'
           GITHUB_TOKEN: ${{ github.token }}
 
+      # The real Cppcheck and Flawfinder, for the test that runs a C analysis through them.
+      - name: Install Cppcheck and Flawfinder (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cppcheck flawfinder
+
       - name: Run tests (Windows/macOS)
         if: runner.os != 'Linux'
         run: npm test
@@ -51,3 +56,5 @@ jobs:
           # (Windows skips them: ctrace runs through WSL there).
           CORETRACE_E2E_DOWNLOAD: '1'
           GITHUB_TOKEN: ${{ github.token }}
+          # On macOS the real-analyzer test must run: a missing tool fails it instead of skipping it.
+          CORETRACE_REQUIRE_REAL_ANALYZERS: ${{ runner.os == 'macOS' && '1' || '' }}
