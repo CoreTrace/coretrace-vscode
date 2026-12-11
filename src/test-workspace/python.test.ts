@@ -7,6 +7,7 @@ import * as AnalysisRunner from '../ctrace/AnalysisRunner';
 import * as BinaryUpdater from '../ctrace/BinaryUpdater';
 import { setMockWslAvailableForTesting } from '../ctrace/CommandBuilder';
 import { setScanDirectoryForTesting } from '../ctraceRunner';
+import { realCtrace } from '../test/realCtrace';
 
 const ALL_STATIC = ['cppcheck', 'flawfinder', 'ikos', 'tscancode', 'ctrace_stack_analyzer', 'coretrace-python-analyzer'];
 
@@ -93,8 +94,9 @@ suite('Run Analysis on Python files', function () {
     });
 
     test('with a real ctrace 0.85 or newer, Python findings reach the Problems panel', async function () {
-        // CTRACE_BIN: a ctrace with the Python analyzer, e.g. the one the extension downloads.
-        const binary = process.env.CTRACE_BIN;
+        // A ctrace with the Python analyzer: CTRACE_BIN, or the latest release on CI.
+        this.timeout(600000);
+        const binary = await realCtrace();
         if (!binary || !posix) { this.skip(); }
         runner.runCommand = originalRunCommand;
         updater.ensureBinary = async () => binary!;

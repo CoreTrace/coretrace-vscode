@@ -6,6 +6,7 @@ import { runCommand } from '../ctrace/AnalysisRunner';
 import { buildCommand } from '../ctrace/CommandBuilder';
 import { parseSarifOutput } from '../ctrace/SarifParser';
 import { parseStackReport } from '../ctrace/StackParser';
+import { realCtrace } from './realCtrace';
 import { buildCtraceArgs, buildStackAnalyzerArgs, generateConfigFileIfNeeded, shellQuoteArgs, CtraceUIState } from '../ctraceRunner';
 
 /**
@@ -15,7 +16,7 @@ import { buildCtraceArgs, buildStackAnalyzerArgs, generateConfigFileIfNeeded, sh
  * Skipped otherwise, which includes CI.
  */
 const REPO_BINARY = path.resolve(__dirname, '..', '..', 'ctrace');
-const BIN = process.env.CTRACE_BIN || (fs.existsSync(REPO_BINARY) ? REPO_BINARY : '');
+let BIN = '';
 
 const SOURCE = `#include <stdlib.h>
 #include <string.h>
@@ -42,7 +43,9 @@ suite('Analysis parameters: real ctrace', function () {
     let root = '';
     let file = '';
 
-    suiteSetup(function () {
+    suiteSetup(async function () {
+        this.timeout(600000);
+        BIN = await realCtrace(REPO_BINARY);
         if (!BIN || process.platform === 'win32') { this.skip(); }
         root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctrace-params-'));
         fs.mkdirSync(path.join(root, 'src'));
